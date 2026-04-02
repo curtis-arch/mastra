@@ -3334,7 +3334,16 @@ export class Run<
             );
           }
         } catch (err) {
-          self.streamOutput?.rejectResults(err as unknown as Error);
+          // On Cloudflare Workers, the AI SDK's internal stream merging may throw
+          // a RefcountedCanceler error when the request context is torn down after
+          // suspend/resume. This is not a real step failure — skip rejectResults
+          // so the workflow reports the correct status.
+          // See: https://github.com/mastra-ai/mastra/issues/14647
+          const isCfIoError = err instanceof Error &&
+            err.message.includes('Cannot perform I/O on behalf of a different request');
+          if (!isCfIoError) {
+            self.streamOutput?.rejectResults(err as unknown as Error);
+          }
           self.closeStreamAction?.().catch(() => {});
         }
       },
@@ -3452,7 +3461,12 @@ export class Run<
             self.streamOutput.updateResults(executionResults);
           }
         } catch (err) {
-          self.streamOutput?.rejectResults(err as unknown as Error);
+          // Skip rejectResults for CF Workers I/O context errors (see issue #14647).
+          const isCfIoError = err instanceof Error &&
+            err.message.includes('Cannot perform I/O on behalf of a different request');
+          if (!isCfIoError) {
+            self.streamOutput?.rejectResults(err as unknown as Error);
+          }
           self.closeStreamAction?.().catch(() => {});
         }
       },
@@ -4161,7 +4175,12 @@ export class Run<
             self.streamOutput.updateResults(executionResults);
           }
         } catch (err) {
-          self.streamOutput?.rejectResults(err as unknown as Error);
+          // Skip rejectResults for CF Workers I/O context errors (see issue #14647).
+          const isCfIoError = err instanceof Error &&
+            err.message.includes('Cannot perform I/O on behalf of a different request');
+          if (!isCfIoError) {
+            self.streamOutput?.rejectResults(err as unknown as Error);
+          }
           self.closeStreamAction?.().catch(() => {});
         }
       },

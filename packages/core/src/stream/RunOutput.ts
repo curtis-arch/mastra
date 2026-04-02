@@ -1,6 +1,6 @@
 import EventEmitter from 'node:events';
-import { ReadableStream, WritableStream } from 'node:stream/web';
-import type { ReadableStreamGetReaderOptions, ReadableWritablePair, StreamPipeOptions } from 'node:stream/web';
+import { ReadableStream } from 'node:stream/web';
+import type { ReadableStreamGetReaderOptions, ReadableWritablePair, StreamPipeOptions, WritableStream } from 'node:stream/web';
 import type { LanguageModelUsage } from '@internal/ai-sdk-v5';
 import type { WorkflowResult, WorkflowRunStatus } from '../workflows';
 import { DelayedPromise } from './aisdk/v5/compat';
@@ -53,105 +53,11 @@ export class WorkflowRunOutput<
     workflowId: string;
     stream: ReadableStream<WorkflowStreamEvent>;
   }) {
-    const self = this;
     this.runId = runId;
     this.workflowId = workflowId;
 
     this.#baseStream = stream;
-    stream
-      .pipeTo(
-        new WritableStream({
-          start() {
-            const chunk: WorkflowStreamEvent = {
-              type: 'workflow-start',
-              runId: self.runId,
-              from: ChunkFrom.WORKFLOW,
-              payload: {
-                workflowId: self.workflowId,
-              },
-            } as WorkflowStreamEvent;
-
-            self.#bufferedChunks.push(chunk);
-            self.#emitter.emit('chunk', chunk);
-          },
-          write(chunk) {
-            if (chunk.type !== 'workflow-step-finish') {
-              self.#bufferedChunks.push(chunk);
-              self.#emitter.emit('chunk', chunk);
-            }
-
-            if (chunk.type === 'workflow-step-output') {
-              if ('output' in chunk.payload && chunk.payload.output) {
-                const output = chunk.payload.output;
-                if (output.type === 'finish') {
-                  if (output.payload && 'usage' in output.payload && output.payload.usage) {
-                    self.#updateUsageCount(output.payload.usage);
-                  } else if (output.payload && 'output' in output.payload && output.payload.output) {
-                    const outputPayload = output.payload.output;
-                    if ('usage' in outputPayload && outputPayload.usage) {
-                      self.#updateUsageCount(outputPayload.usage);
-                    }
-                  }
-                }
-              }
-            } else if (chunk.type === 'workflow-canceled') {
-              self.#status = 'canceled';
-            } else if (chunk.type === 'workflow-step-suspended') {
-              self.#status = 'suspended';
-            } else if (chunk.type === 'workflow-step-result' && chunk.payload.status === 'failed') {
-              // Check if the failure was due to a tripwire
-              if (chunk.payload.tripwire) {
-                self.#status = 'tripwire';
-                self.#tripwireData = chunk.payload.tripwire;
-              } else {
-                self.#status = 'failed';
-              }
-            } else if (chunk.type === 'workflow-paused') {
-              self.#status = 'paused';
-            }
-          },
-          close() {
-            if (self.#status === 'running') {
-              self.#status = 'success';
-            }
-
-            self.#emitter.emit('chunk', {
-              type: 'workflow-finish',
-              runId: self.runId,
-              from: ChunkFrom.WORKFLOW,
-              payload: {
-                workflowStatus: self.#status,
-                metadata: self.#streamError
-                  ? {
-                      error: self.#streamError,
-                      errorMessage: self.#streamError?.message,
-                    }
-                  : {},
-                output: {
-                  usage: self.#usageCount,
-                },
-                // Include tripwire data when status is 'tripwire'
-                ...(self.#status === 'tripwire' && self.#tripwireData ? { tripwire: self.#tripwireData } : {}),
-              },
-            });
-
-            self.#delayedPromises.usage.resolve(self.#usageCount);
-
-            Object.entries(self.#delayedPromises).forEach(([key, promise]) => {
-              if (promise.status.type === 'pending') {
-                promise.reject(new Error(`promise '${key}' was not resolved or rejected when stream finished`));
-              }
-            });
-
-            self.#streamFinished = true;
-            self.#emitter.emit('finish');
-          },
-        }),
-      )
-      .catch(reason => {
-        // eslint-disable-next-line no-console
-        console.log(' something went wrong', reason);
-      });
+    this.#startPipeline(stream);
   }
 
   #getDelayedPromise<T>(promise: DelayedPromise<T>): Promise<T> {
@@ -224,98 +130,154 @@ export class WorkflowRunOutput<
     this.#streamFinished = false;
     this.#consumptionStarted = false;
     this.#status = 'running';
+    this.#streamError = undefined;
+    this.#tripwireData = undefined;
     this.#delayedPromises = {
       usage: new DelayedPromise<LanguageModelUsage>(),
       result: new DelayedPromise<TResult>(),
     };
 
+    this.#startPipeline(stream);
+  }
+
+  /**
+   * Consume the source stream using a manual reader loop instead of
+   * stream.pipeTo(). This avoids creating a WritableStream and its
+   * internal RefcountedCanceler, which causes "Cannot perform I/O on
+   * behalf of a different request" errors on Cloudflare Workers when
+   * workflows suspend in one request and resume in another.
+   *
+   * See: https://github.com/mastra-ai/mastra/issues/14647
+   */
+  #startPipeline(stream: ReadableStream<WorkflowStreamEvent>) {
     const self = this;
-    stream
-      .pipeTo(
-        new WritableStream({
-          start() {
-            const chunk: WorkflowStreamEvent = {
-              type: 'workflow-start',
-              runId: self.runId,
-              from: ChunkFrom.WORKFLOW,
-              payload: {
-                workflowId: self.workflowId,
-              },
-            } as WorkflowStreamEvent;
+    self.#emitStart();
 
-            self.#bufferedChunks.push(chunk);
-            self.#emitter.emit('chunk', chunk);
-          },
-          write(chunk) {
-            if (chunk.type !== 'workflow-step-finish') {
-              self.#bufferedChunks.push(chunk);
-              self.#emitter.emit('chunk', chunk);
+    const reader = stream.getReader();
+    (async () => {
+      try {
+        while (true) {
+          const { done, value } = await reader.read();
+          if (done) break;
+          self.#processChunk(value);
+        }
+        self.#finalize();
+      } catch (err) {
+        // On CF Workers, reader.read() may throw RefcountedCanceler when
+        // internal AI SDK stream merging touches a dead request context.
+        // If we were still "running" (no step failure), force success.
+        const isCfIoError = err && typeof err === 'object' && 'message' in err &&
+          String((err as Error).message).includes('Cannot perform I/O on behalf of a different request');
+        if (isCfIoError && self.#status === 'running') {
+          self.#status = 'success';
+        }
+        if (isCfIoError) {
+          self.#finalize();
+        } else {
+          // eslint-disable-next-line no-console
+          console.log(' something went wrong', err);
+        }
+      } finally {
+        reader.releaseLock();
+      }
+    })();
+  }
+
+  #emitStart() {
+    const chunk: WorkflowStreamEvent = {
+      type: 'workflow-start',
+      runId: this.runId,
+      from: ChunkFrom.WORKFLOW,
+      payload: {
+        workflowId: this.workflowId,
+      },
+    } as WorkflowStreamEvent;
+
+    this.#bufferedChunks.push(chunk);
+    this.#emitter.emit('chunk', chunk);
+  }
+
+  #processChunk(chunk: WorkflowStreamEvent) {
+    if (chunk.type !== 'workflow-step-finish') {
+      this.#bufferedChunks.push(chunk);
+      this.#emitter.emit('chunk', chunk);
+    }
+
+    if (chunk.type === 'workflow-step-output') {
+      if ('output' in chunk.payload && chunk.payload.output) {
+        const output = chunk.payload.output;
+        if (output.type === 'finish') {
+          if (output.payload && 'usage' in output.payload && output.payload.usage) {
+            this.#updateUsageCount(output.payload.usage);
+          } else if (output.payload && 'output' in output.payload && output.payload.output) {
+            const outputPayload = output.payload.output;
+            if ('usage' in outputPayload && outputPayload.usage) {
+              this.#updateUsageCount(outputPayload.usage);
             }
+          }
+        }
+      }
+    } else if (chunk.type === 'workflow-canceled') {
+      this.#status = 'canceled';
+    } else if (chunk.type === 'workflow-step-suspended') {
+      this.#status = 'suspended';
+    } else if (chunk.type === 'workflow-step-result' && chunk.payload.status === 'failed') {
+      // Check if the failure was due to a tripwire
+      if (chunk.payload.tripwire) {
+        this.#status = 'tripwire';
+        this.#tripwireData = chunk.payload.tripwire;
+      } else {
+        this.#status = 'failed';
+      }
+    } else if (chunk.type === 'workflow-paused') {
+      this.#status = 'paused';
+    }
+  }
 
-            if (chunk.type === 'workflow-step-output') {
-              if ('output' in chunk.payload && chunk.payload.output) {
-                const output = chunk.payload.output;
-                if (output.type === 'finish') {
-                  if (output.payload && 'usage' in output.payload && output.payload.usage) {
-                    self.#updateUsageCount(output.payload.usage);
-                  } else if (output.payload && 'output' in output.payload && output.payload.output) {
-                    const outputPayload = output.payload.output;
-                    if ('usage' in outputPayload && outputPayload.usage) {
-                      self.#updateUsageCount(outputPayload.usage);
-                    }
-                  }
-                }
+  #finalize() {
+    if (this.#status === 'running') {
+      this.#status = 'success';
+    }
+
+    // Wrap emit in try/catch — on CF Workers the fullStream controller
+    // may be dead if the HTTP response already closed
+    try {
+      this.#emitter.emit('chunk', {
+        type: 'workflow-finish',
+        runId: this.runId,
+        from: ChunkFrom.WORKFLOW,
+        payload: {
+          workflowStatus: this.#status,
+          metadata: this.#streamError
+            ? {
+                error: this.#streamError,
+                errorMessage: this.#streamError?.message,
               }
-            } else if (chunk.type === 'workflow-canceled') {
-              self.#status = 'canceled';
-            } else if (chunk.type === 'workflow-step-suspended') {
-              self.#status = 'suspended';
-            } else if (chunk.type === 'workflow-step-result' && chunk.payload.status === 'failed') {
-              // Check if the failure was due to a tripwire
-              if (chunk.payload.tripwire) {
-                self.#status = 'tripwire';
-                self.#tripwireData = chunk.payload.tripwire;
-              } else {
-                self.#status = 'failed';
-              }
-            } else if (chunk.type === 'workflow-paused') {
-              self.#status = 'paused';
-            }
+            : {},
+          output: {
+            usage: this.#usageCount,
           },
-          close() {
-            if (self.#status === 'running') {
-              self.#status = 'success';
-            }
-
-            self.#emitter.emit('chunk', {
-              type: 'workflow-finish',
-              runId: self.runId,
-              from: ChunkFrom.WORKFLOW,
-              payload: {
-                workflowStatus: self.#status,
-                metadata: self.#streamError
-                  ? {
-                      error: self.#streamError,
-                      errorMessage: self.#streamError?.message,
-                    }
-                  : {},
-                output: {
-                  usage: self.#usageCount,
-                },
-                // Include tripwire data when status is 'tripwire'
-                ...(self.#status === 'tripwire' && self.#tripwireData ? { tripwire: self.#tripwireData } : {}),
-              },
-            });
-
-            self.#streamFinished = true;
-            self.#emitter.emit('finish');
-          },
-        }),
-      )
-      .catch(reason => {
-        // eslint-disable-next-line no-console
-        console.log(' something went wrong', reason);
+          ...(this.#status === 'tripwire' && this.#tripwireData ? { tripwire: this.#tripwireData } : {}),
+        },
       });
+    } catch (_emitErr) {
+      // CF Workers: fullStream controller likely dead
+    }
+
+    this.#delayedPromises.usage.resolve(this.#usageCount);
+
+    Object.entries(this.#delayedPromises).forEach(([key, promise]) => {
+      if (promise.status.type === 'pending') {
+        promise.reject(new Error(`promise '${key}' was not resolved or rejected when stream finished`));
+      }
+    });
+
+    this.#streamFinished = true;
+    try {
+      this.#emitter.emit('finish');
+    } catch (_finishErr) {
+      // CF Workers: same I/O context issue
+    }
   }
 
   async consumeStream(options?: Parameters<typeof consumeStream>[0]): Promise<void> {
